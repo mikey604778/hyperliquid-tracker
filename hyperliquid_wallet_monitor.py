@@ -84,6 +84,28 @@ def get_tracked_wallets() -> list[dict]:
     return wallets
 
 # ==============================================================================
+# Silent alert filters: (wallet address lowercased, coin uppercased) pairs for which any
+# BUY / LONG open or increase is ignored (no Telegram message). Sells, shorts, reduces and
+# closes on the same coin -- and everything for every other wallet/coin -- still alert.
+SUPPRESSED_LONG_INCREASES = {
+    ("0x418aa6bf98a2b2bc93779f810330d88cde488888", "ENA"),  # Big Whale: no ENA buys
+}
+
+
+def should_suppress_long_increase(address: str, coin: str) -> bool:
+    return ((address or "").lower(), (coin or "").upper()) in SUPPRESSED_LONG_INCREASES
+
+
+def is_long_increase_fill(fill: dict) -> bool:
+    """True if this userFills entry opens or grows a LONG (a buy that leaves a net long
+    position bigger than before). A buy that merely reduces/closes a short is NOT one."""
+    sz = float(fill.get("sz", 0) or 0)
+    start_position = float(fill.get("startPosition", 0) or 0)
+    signed_sz = sz if fill.get("side", "B") == "B" else -sz
+    new_position = start_position + signed_sz
+    return signed_sz > 0 and new_position > 0 and start_position >= 0
+
+
 def md_escape(text: str) -> str:
     """Escapes special markdown formatting characters required by Telegram."""
     escape_chars = r"_*[]()~`>#+-=|{}.!"
@@ -469,6 +491,8 @@ def build_fallback_alert(coin: str, old_szi: float, new_szi: float, state: dict)
 
     # Case 2: scale-in / add (same side, magnitude grew) or a brand-new open.
     if new_sign != 0 and (old_sign == 0 or new_sign == old_sign) and abs(new_szi) > abs(old_szi) + 1e-9:
+        if new_sign > 0 and should_suppress_long_increase(state.get("address", ""), coin):
+            return None
         side_word = "LONG" if new_sign > 0 else "SHORT"
         icon = "🟢" if side_word == "LONG" else "🔴"
         size_added = abs(new_szi) - abs(old_szi)
@@ -669,10 +693,16 @@ async def handle_websocket_stream(state: dict):
                             sys.stdout.flush()
 
                         for fill in new_fills:
-                            alert_text = build_fill_alert(
-                                fill, entry_px_by_coin, state["mark_by_coin"], label, address
-                            )
-                            await send_telegram_message(session, alert_text)
+                            if should_suppress_long_increase(address, fill.get("coin")) and is_long_increase_fill(fill):
+                                sys.stdout.write(
+                                    f"[INFO] [{label}] Suppressed {fill.get('coin')} long increase alert (filter).\n"
+                                )
+                                sys.stdout.flush()
+                            else:
+                                alert_text = build_fill_alert(
+                                    fill, entry_px_by_coin, state["mark_by_coin"], label, address
+                                )
+                                await send_telegram_message(session, alert_text)
 
                             state["last_fill_time"], state["last_fill_tid"] = _fill_key(fill)
 
