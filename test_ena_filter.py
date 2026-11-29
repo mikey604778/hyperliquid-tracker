@@ -36,3 +36,23 @@ class EnaFilter(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WalletConfig(unittest.TestCase):
+    def setUp(self):
+        self._saved = dict(os.environ)
+        for k in list(os.environ):
+            if k.startswith("WALLET_") or k == "HYPERLIQUID_WALLET_ADDRESS":
+                del os.environ[k]
+
+    def tearDown(self):
+        os.environ.clear(); os.environ.update(self._saved)
+
+    def test_no_defaults_and_no_legacy_fallback(self):
+        os.environ["HYPERLIQUID_WALLET_ADDRESS"] = "0x833b99b27dac651d02080f5e220e929df891db06"
+        self.assertEqual(m.get_tracked_wallets(), [])
+
+    def test_env_wallets_only(self):
+        os.environ.update({"WALLET_1_LABEL": "Big Whale", "WALLET_1_ADDRESS": BIG,
+                           "WALLET_2_LABEL": "Medium Whale", "WALLET_2_ADDRESS": MED})
+        self.assertEqual([w["label"] for w in m.get_tracked_wallets()], ["Big Whale", "Medium Whale"])

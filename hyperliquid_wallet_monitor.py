@@ -36,37 +36,20 @@ def _state_file_for(address: str) -> str:
 
 
 def get_tracked_wallets() -> list[dict]:
-    """Reads the list of wallets to track from environment variables: WALLET_<N>_LABEL /
-    WALLET_<N>_ADDRESS for N = 1, 2, 3, ... stopping at the first missing address. Slot 1
-    falls back to the legacy HYPERLIQUID_WALLET_ADDRESS var (and "Medium Whale 1" as its
-    label) so existing Railway configs keep working unchanged. Slot 2 defaults to the
-    address the user asked to add ("Big Whale 2") if WALLET_2_ADDRESS isn't set, so it
-    works immediately without a Railway variable -- add that var on Railway too if you
-    want it configurable without a code change later.
-
-    A slot-3 default duplicating slot 1's address (0x833b99b2...db06, "Whale 3") briefly
-    existed here and caused that wallet to alert twice under two different labels for the
-    same trades -- removed. Every tracked address must be unique; add a genuinely new
-    address via WALLET_3_ADDRESS/WALLET_3_LABEL (env vars only, no default) if a third
-    wallet is wanted."""
+    """Reads the wallets to track from environment variables only: WALLET_<N>_LABEL /
+    WALLET_<N>_ADDRESS for N = 1, 2, 3, ... stopping at the first missing address. There
+    are no built-in default addresses and no legacy HYPERLIQUID_WALLET_ADDRESS fallback --
+    Railway variables are the single source of truth, so a stale or missing variable can
+    never silently bring back an old wallet. Every tracked address must be unique."""
     wallets = []
-
-    default_addresses = {
-        1: os.environ.get("HYPERLIQUID_WALLET_ADDRESS"),
-        2: "0x418aa6bf98a2b2bc93779f810330d88cde488888",
-    }
-    default_labels = {
-        1: "Medium Whale 1",
-        2: "Big Whale 2",
-    }
 
     seen_addresses = {}
     n = 1
     while True:
-        address = os.environ.get(f"WALLET_{n}_ADDRESS", default_addresses.get(n))
+        address = os.environ.get(f"WALLET_{n}_ADDRESS")
         if not address:
             break
-        label = os.environ.get(f"WALLET_{n}_LABEL", default_labels.get(n, f"Whale {n}"))
+        label = os.environ.get(f"WALLET_{n}_LABEL", f"Whale {n}")
 
         normalized = address.lower()
         if normalized in seen_addresses:
@@ -754,8 +737,8 @@ async def main():
     wallets = get_tracked_wallets()
     if not wallets:
         sys.stderr.write(
-            "[ERROR] No wallets configured. Set HYPERLIQUID_WALLET_ADDRESS (or "
-            "WALLET_1_ADDRESS) at minimum.\n"
+            "[ERROR] No wallets configured. Set WALLET_1_ADDRESS (and "
+            "WALLET_1_LABEL) at minimum.\n"
         )
         sys.stderr.flush()
         sys.exit(1)
