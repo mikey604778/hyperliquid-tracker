@@ -421,6 +421,86 @@ def build_fill_alert(
 
 
 # ==============================================================================
+# FILL AGGREGATION BUFFER (collapses a burst of partial fills into ONE alert)
+# ==============================================================================
+# A single limit order often fills in dozens of tiny pieces within the same second or
+# two. Alerting per piece floods the chat, so fills are buffered per
+# (wallet address, coin, direction) for FILL_AGGREGATION_SECONDS from the FIRST fill of the
+# burst, then flushed as a single combined alert: summed size, volume-weighted average
+# fill price, and the latest position total / avg entry. A lone fill is delivered
+# unchanged once the window closes.
+FILL_AGGREGATION_SECONDS = float(os.environ.get("FILL_AGGREGATION_SECONDS", "5"))
+
+# key -> {"fills": [...], "state": tracker state}; one entry per open window.
+_FILL_BUFFER: dict[tuple, dict] = {}
+
+
+def fill_buffer_key(address: str, fill: dict) -> tuple:
+    action = fill.get("dir") or ("Buy" if fill.get("side", "B") == "B" else "Sell")
+    return ((address or "").lower(), str(fill.get("coin", "?")).upper(), str(action))
+
+
+def merge_fills(fills: list[dict]) -> dict:
+    """Combines same-wallet/coin/direction fills (in arrival order) into one synthetic
+    userFills entry: summed size, VWAP price, summed realized PNL, and the FIRST fill's
+    startPosition -- so build_fill_alert's start + signed size lands on the latest
+    position total."""
+    if len(fills) == 1:
+        return fills[0]
+    total_sz = sum(float(f.get("sz", 0) or 0) for f in fills)
+    priced = [(float(f.get("px", 0) or 0), float(f.get("sz", 0) or 0)) for f in fills]
+    priced = [(px, sz) for px, sz in priced if px > 0]
+    notional = sum(px * sz for px, sz in priced)
+    priced_sz = sum(sz for _, sz in priced)
+    merged = dict(fills[0])
+    merged["sz"] = repr(total_sz)
+    merged["px"] = repr(notional / priced_sz) if priced_sz else "0"
+    merged["closedPnl"] = repr(sum(float(f.get("closedPnl", 0) or 0) for f in fills))
+    return merged
+
+
+async def _flush_fill_batch(key: tuple) -> None:
+    try:
+        await asyncio.sleep(FILL_AGGREGATION_SECONDS)
+    except asyncio.CancelledError:
+        pass  # still flush below so a cancelled window never drops an alert
+    batch = _FILL_BUFFER.pop(key, None)
+    if not batch:
+        return
+    state = batch["state"]
+    try:
+        merged = merge_fills(batch["fills"])
+        alert_text = build_fill_alert(
+            merged, state["entry_by_coin"], state["mark_by_coin"], state["label"], state["address"]
+        )
+        if len(batch["fills"]) > 1:
+            sys.stdout.write(
+                f"[INFO] [{state['label']}] Aggregated {len(batch['fills'])} fills on "
+                f"{key[1]} ({key[2]}) into one alert.\n"
+            )
+            sys.stdout.flush()
+        # Own short-lived session: the websocket session that received the fills may have
+        # been torn down (reconnect) by the time the window closes.
+        async with aiohttp.ClientSession() as session:
+            await send_telegram_message(session, alert_text)
+    except Exception as e:
+        sys.stderr.write(f"[ERROR] Failed to flush aggregated fill alert for {key}: {e}\n")
+        sys.stderr.flush()
+
+
+def queue_fill_alert(fill: dict, state: dict) -> None:
+    """Adds a fill to its (wallet, coin, direction) window, opening one (and starting the
+    timer) if this is the first fill of a burst."""
+    key = fill_buffer_key(state["address"], fill)
+    batch = _FILL_BUFFER.get(key)
+    if batch is None:
+        _FILL_BUFFER[key] = {"fills": [fill], "state": state}
+        asyncio.create_task(_flush_fill_batch(key))
+    else:
+        batch["fills"].append(fill)
+
+
+# ==============================================================================
 # STATE FALLBACK ENGINE (webData2-driven safety net for dropped userFills messages)
 # ==============================================================================
 # userFills is the fast path for alerts; webData2 is the source of truth for the
@@ -682,10 +762,7 @@ async def handle_websocket_stream(state: dict):
                                 )
                                 sys.stdout.flush()
                             else:
-                                alert_text = build_fill_alert(
-                                    fill, entry_px_by_coin, state["mark_by_coin"], label, address
-                                )
-                                await send_telegram_message(session, alert_text)
+                                queue_fill_alert(fill, state)
 
                             state["last_fill_time"], state["last_fill_tid"] = _fill_key(fill)
 
